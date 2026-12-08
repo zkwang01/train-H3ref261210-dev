@@ -1,0 +1,24 @@
+[
+  {
+    "video": "targets/camera_c.mp4",
+    "camera": "cameras/camera_c.json",
+    "prompt": "A person jumps beside the window, seen from the requested camera.",
+    "references": [
+      {
+        "type": "image",
+        "image": "references/camera_a.jpg",
+        "camera": {
+          "size": [640, 480],
+          "K": [[500, 0, 320], [0, 500, 240], [0, 0, 1]],
+          "c2w": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+          "scene_time": 2.0
+        }
+      },
+      {
+        "type": "video",
+        "video": "references/camera_b.mp4",
+        "camera": "cameras/camera_b.json"
+      }
+    ]
+  }
+]
