@@ -113,21 +113,101 @@ def _read_video(path, limit, target_size, requested):
     return output[:length], indices[:length], source_size
 
 
-def _track(camera, root, indices, source_size, canvas_size, label, is_image):
-    if isinstance(camera, str):
+def _camera_model(camera, label):
+    # K and lens parameters must describe the RGB that is actually decoded.
+    # A rectified RGB uses its rectified K, irrespective of the original lens.
+    model = str(camera.get("camera_model", "pinhole")).lower()
+    if "undistorted" in camera and type(camera["undistorted"]) is not bool:
+        raise ValueError(f"{label}: undistorted must be a boolean")
+    if camera.get("undistorted") or model in ("pinhole", "simple_pinhole"):
+        if not camera.get("undistorted") and (
+                "ray_lut" in camera or np.any(np.asarray(camera.get("distortion", [])) != 0)):
+            raise ValueError(f"{label}: specify camera_model for calibrated distorted RGB")
+        return "pinhole"
+    if model not in ("opencv_fisheye", "ray_lut"):
+        raise ValueError(f"{label}: unsupported camera_model {model!r}")
+    return model
+
+
+def _lens_fields(camera, model, root, indices, nframes, source_size, pixel_transform, label):
+    if model == "pinhole":
+        return {}
+    if model == "opencv_fisheye":
+        coeff = np.asarray(camera.get("distortion"), dtype=np.float64)
+        if coeff.shape == (4,):
+            coeff = np.broadcast_to(coeff, (nframes, 4))
+        if coeff.shape != (nframes, 4) or not np.isfinite(coeff).all():
+            raise ValueError(f"{label}: opencv_fisheye needs finite [k1,k2,k3,k4] or one row per frame")
+        # Coefficients operate in normalized camera coordinates and survive resize/crop unchanged.
+        return {"camera_model": model, "distortion": torch.from_numpy(coeff[indices])}
+
+    lut = camera.get("ray_lut")
+    if isinstance(lut, str):
+        if Path(lut).suffix.lower() != ".npy":
+            raise ValueError(f"{label}: ray_lut file must be a numeric .npy array")
+        lut = np.load(root / lut, mmap_mode="c", allow_pickle=False)
+    lut = np.asarray(lut)
+    if lut.ndim not in (3, 4) or lut.shape[-1] != 3 or not np.issubdtype(lut.dtype, np.floating):
+        raise ValueError(f"{label}: ray_lut must be floating [H,W,3] or [frames,H,W,3]")
+    if lut.ndim == 4:
+        if lut.shape[0] != nframes:
+            raise ValueError(f"{label}: ray_lut needs one map per source frame")
+        lut = lut[indices]
+    source_from_canvas = np.linalg.inv(pixel_transform)
+    if "ray_lut_from_canvas" in camera:
+        # On a source camera annotation this maps decoded source pixels into LUT pixels.
+        lut_from_source = np.asarray(camera["ray_lut_from_canvas"], dtype=np.float64)
+        if (lut_from_source.shape != (3, 3) or not np.isfinite(lut_from_source).all()
+                or not np.allclose(lut_from_source[2], [0, 0, 1])
+                or abs(np.linalg.det(lut_from_source[:2, :2])) < 1e-12):
+            raise ValueError(f"{label}: ray_lut_from_canvas must be a finite, nonsingular pixel affine")
+        lut_from_canvas = lut_from_source @ source_from_canvas
+    else:
+        if lut.shape[-3:-1] != source_size[::-1]:
+            raise ValueError(f"{label}: a differently sized ray_lut needs an explicit ray_lut_from_canvas")
+        lut_from_canvas = source_from_canvas
+    return {"camera_model": model, "ray_lut": torch.from_numpy(np.asarray(lut, dtype=np.float32)),
+            "ray_lut_from_canvas": torch.from_numpy(lut_from_canvas)}
+
+
+def load_camera_track(camera, root=".", indices=None, source_size=None, canvas_size=None,
+                      label="camera", is_image=False):
+    """Read a target or reference camera for inference without opening any RGB.
+
+    Relative JSON/.npy paths use root; sizes here are (width, height). If no
+    indices are supplied, keep all source timestamps in their original order.
+    Supply canvas_size when applying the training cover-resize and center crop.
+    """
+    root = Path(root)
+    if isinstance(camera, (str, Path)):
         camera = _json(root / camera)
     if not isinstance(camera, dict):
         raise ValueError(f"{label}: camera must be an object or a path to a camera JSON")
     times = np.atleast_1d(np.asarray(camera["scene_time"], dtype=np.float64))
     if times.ndim != 1 or not np.isfinite(times).all() or (is_image and len(times) != 1):
         raise ValueError(f"{label}: scene_time must contain one finite timestamp per source frame")
+    if source_size is None:
+        source_size = camera.get("size")
+        if source_size is None:
+            raise ValueError(f"{label}: provide camera.size or source_size in (width,height) order")
+    source_size = tuple(source_size)
+    if len(source_size) != 2 or min(source_size) <= 0:
+        raise ValueError(f"{label}: expected positive source image dimensions")
+    if indices is None:
+        indices = np.arange(len(times))
+    indices = np.asarray(indices)
+    if indices.ndim != 1 or not indices.size or not np.issubdtype(indices.dtype, np.integer) or indices.min() < 0:
+        raise ValueError(f"{label}: indices must contain nonnegative integer source frame indices")
+    indices = indices.tolist()
     if max(indices) >= len(times):
         raise ValueError(f"{label}: missing timestamp for decoded frame {max(indices)}")
     if "size" in camera and tuple(camera["size"]) != source_size:
         raise ValueError(f"{label}: camera size must equal decoded source (width, height) {source_size}")
+    model = _camera_model(camera, label)
     matrices = {}
     for name, dim in (("K", 3), ("c2w", 4)):
-        value = np.asarray(camera[name], dtype=np.float64)
+        raw = np.eye(3) if model == "ray_lut" and name == "K" and name not in camera else camera[name]
+        value = np.asarray(raw, dtype=np.float64)
         if value.shape == (dim, dim):
             value = np.broadcast_to(value, (len(times), dim, dim))
         if value.shape != (len(times), dim, dim):
@@ -152,7 +232,12 @@ def _track(camera, root, indices, source_size, canvas_size, label, is_image):
         "size": (height, width),
         "frame_indices": torch.tensor(indices, dtype=torch.long),
     }
+    track.update(_lens_fields(camera, model, root, indices, len(times), source_size, pixel_transform, label))
     return track
+
+
+# Preserve the original loader name for code that imported it directly.
+_track = load_camera_track
 
 
 class Ref2VA4DDataset(Dataset):
@@ -161,6 +246,15 @@ class Ref2VA4DDataset(Dataset):
     Camera JSON fields: K (3x3), c2w (4x4), scene_time (seconds). Matrices may
     be fixed or per source frame. Relative paths use the dataset root. Optional
     camera.size is [source_width, source_height]. Time may be equal across views.
+
+    Omit camera_model for a pinhole camera. For raw OpenCV fisheye RGB use
+    camera_model="opencv_fisheye" and distortion=[k1,k2,k3,k4] (or [T,4]).
+    For other central cameras, camera_model="ray_lut" reads ray_lut as an array
+    or a dataset-root-relative .npy of camera-local directions (x right, y down,
+    z forward) at integer pixel centers. A fixed [H,W,3] table is shared across
+    the stream; [T,H,W,3] follows decoded frame indices. K is optional with a LUT.
+    ray_lut_from_canvas optionally maps decoded source pixels into LUT pixels.
+    For rectified RGB, set undistorted=true and supply the rectified K.
     """
 
     def __init__(self, metadata_path, *, root=None, height=480, width=832, num_frames=124):
@@ -185,7 +279,7 @@ class Ref2VA4DDataset(Dataset):
             raise ValueError(f"sample {index}: prompt must be a string")
         path = self.root / row["video"]
         video, indices, size = _read_video(path, self.num_frames, self.canvas, row.get("frame_indices"))
-        target = _track(row["camera"], self.root, indices, size, self.canvas, path, False)
+        target = load_camera_track(row["camera"], self.root, indices, size, self.canvas, path, False)
         references, ref_tracks = [], []
         if not isinstance(row.get("references"), list) or not row["references"]:
             raise ValueError(f"sample {index}: expected at least one posed reference")
@@ -202,7 +296,7 @@ class Ref2VA4DDataset(Dataset):
             else:
                 visual, indices, size = _read_video(path, len(video), None, ref.get("frame_indices"))
             references.append({"type": kind, kind: visual})
-            ref_tracks.append(_track(ref["camera"], self.root, indices, size, None, path, kind == "image"))
+            ref_tracks.append(load_camera_track(ref["camera"], self.root, indices, size, None, path, kind == "image"))
         geometry = {"references": ref_tracks, "target": target}
         if "near_depth" in row:
             near_depth = float(row["near_depth"])

@@ -1,10 +1,11 @@
-"""Train a Ref2VA LoRA and ViewNeXt camera branch with per-frame scene time."""
+"""Train a Ref2VA LoRA with a ViewNeXt or RICE camera branch and per-frame scene time."""
 import argparse
 import gc
 import json
 import math
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import torch
@@ -17,12 +18,29 @@ from ref2va4d.training import attach_trainable_layers, encode_sample, save_adapt
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("dataset", type=Path, help="Dataset directory containing metadata.json")
+    p.add_argument("--dataset_format", choices=["metadata", "dl3dv"], default="metadata")
+    p.add_argument("--samples_per_epoch", type=int, help="Number of DL3DV random draws per epoch")
+    p.add_argument("--encoder_device", default="cuda", help="Device for the frozen video VAE")
+    p.add_argument("--block_device", help="Second GPU for the middle half of DiT blocks during training")
+    p.add_argument("--text_device", help="Optional separate GPU for the frozen text encoder")
+    p.add_argument("--fixed_prompt_cache", type=Path,
+                   help="Use cached task text embeddings; image and video references use the VAE only")
     p.add_argument("--stage", choices=["fit", "prepare", "train"], default="fit")
     p.add_argument("--cache_dir", type=Path, help="Persistent encoded dataset; required for separate stages")
     p.add_argument("--model_root", type=Path, help="MiniMax-H3 directory containing Ref2VA/ (local weights)")
     p.add_argument("--nf4_dir", type=Path, help="Directory with the official Ref2VA NF4 weights")
     p.add_argument("--output_path", type=Path, default=Path(__file__).resolve().parent / "outputs/ref2va-4d")
     p.add_argument("--viewnext_adapter", type=Path, help="Optional static ViewNeXt camera branch initialization")
+    p.add_argument("--camera_encoding", choices=("viewnext", "rice"), default="viewnext",
+                   help="Camera attention operator stored with the adapter")
+    p.add_argument("--rice_dense_registers", action="store_true",
+                   help="Give each source frame of a compressed latent one RICE register per spatial patch")
+    p.add_argument("--rice_init_adapter", type=Path,
+                   help="Warm-start RICE LoRA and shared projections from a trained ref2va4d ViewNeXt checkpoint")
+    p.add_argument("--pi3x_warp_reference", action="store_true",
+                   help="Add a target-view point-cloud video rendered using the reference images and camera tracks")
+    p.add_argument("--pi3x_repo", type=Path, help="Checkout of Pi3 containing the pi3 package")
+    p.add_argument("--pi3x_weights", type=Path, help="Local Pi3X safetensors weights")
     p.add_argument("--lora_rank", type=int, default=128)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--width", type=int, default=832)
@@ -31,10 +49,19 @@ def parse_args():
     p.add_argument("--ref_video_short_edge", type=int, default=480)
     p.add_argument("--ref_video_max_pixels", type=int, default=480 * 832)
     p.add_argument("--num_epochs", type=int, default=1)
+    p.add_argument("--max_steps", type=int, help="Stop after this global update, keeping the usual scene order")
+    p.add_argument("--benchmark_report_step", type=int,
+                   help="At this global update, report peak per-rank GPU memory and continue training")
     p.add_argument("--dataset_repeat", type=int, default=1)
     p.add_argument("--learning_rate", type=float, default=1e-4)
     p.add_argument("--flow_shift", type=float, default=12.0, help="Video flow-matching training shift")
     p.add_argument("--audio_flow_shift", type=float, default=3.0, help="Audio flow-matching training shift")
+    p.add_argument("--no_cpu_offload", action="store_true",
+                   help="Keep checkpointed activations, Pi3X weights and online encoded tensors on GPU")
+    p.add_argument("--fsdp", action="store_true", help="Shard the DiT across data-parallel workers")
+    p.add_argument("--image_device", default="cpu", help="DL3DV JPEG decoding and resizing device")
+    p.add_argument("--state_interval", type=int, default=0, help="Update resumable latest.pt every N updates")
+    p.add_argument("--resume", action="store_true", help="Restore latest.pt in output_path")
     p.add_argument("--save_steps", type=int, default=0, help="Also save adapter weights every N optimizer steps")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args()
@@ -45,6 +72,22 @@ def parse_args():
     if min(args.lora_rank, args.num_epochs, args.dataset_repeat, args.ref_image_short_edge,
            args.ref_video_short_edge, args.ref_video_max_pixels) <= 0 or args.learning_rate <= 0 or args.save_steps < 0:
         p.error("Invalid rank, training length, learning rate, save interval or reference resolution")
+    if args.samples_per_epoch is not None and args.samples_per_epoch < 1:
+        p.error("--samples_per_epoch must be positive")
+    if args.max_steps is not None and args.max_steps < 1:
+        p.error("--max_steps must be positive")
+    if args.benchmark_report_step is not None and args.benchmark_report_step < 1:
+        p.error("--benchmark_report_step must be positive")
+    if (args.rice_dense_registers or args.rice_init_adapter) and args.camera_encoding != "rice":
+        p.error("--rice_dense_registers and --rice_init_adapter require --camera_encoding rice")
+    if args.rice_init_adapter and (args.viewnext_adapter or args.resume):
+        p.error("Choose one source of initial weights: --rice_init_adapter, --viewnext_adapter, or --resume")
+    if (args.pi3x_repo or args.pi3x_weights) and not args.pi3x_warp_reference:
+        p.error("--pi3x_repo and --pi3x_weights require --pi3x_warp_reference")
+    if args.fixed_prompt_cache is not None and args.dataset_format == "dl3dv" and not args.pi3x_warp_reference:
+        p.error("DL3DV fixed prompt layouts require the projected video from --pi3x_warp_reference")
+    if args.fsdp and args.block_device:
+        p.error("--fsdp manages DiT placement and requires --block_device to be omitted")
     return args
 
 
@@ -76,16 +119,24 @@ def load_pipeline(args, stage):
                               "Set DIFFSYNTH_DIR to a DiffSynth-Studio checkout or use BF16.") from exc
     processor = None
     if stage == "prepare":
-        processor = weight_config(args, "Ref2VA/processor/")
-        configs = [
-            weight_config(args, "Ref2VA/text_encoder/model*.safetensors", "minimax-h3-text-encoder-nf4.safetensors"),
-            weight_config(args, "Ref2VA/video_vae/source/model.safetensors", "video_vae_nf4.safetensors"),
-        ]
+        configs = []
+        required = ["video_vae"]
+        if args.fixed_prompt_cache is None:
+            processor = weight_config(args, "Ref2VA/processor/")
+            text = weight_config(args, "Ref2VA/text_encoder/model*.safetensors", "minimax-h3-text-encoder-nf4.safetensors")
+            if args.text_device is not None:
+                text.computation_device = args.text_device
+            configs.append(text)
+            required.extend(["processor", "text_encoder"])
+        configs.append(weight_config(args, "Ref2VA/video_vae/source/model.safetensors", "video_vae_nf4.safetensors"))
     else:
         configs = [weight_config(args, "Ref2VA/transformer/model*.safetensors", "minimax-h3-ref2va-nf4.safetensors")]
-    pipe = MiniMaxH3Pipeline.from_pretrained(torch_dtype=torch.bfloat16, device="cuda",
+        required = ["dit"]
+    device = args.encoder_device if stage == "prepare" else "cuda"
+    if stage == "train" and args.fsdp and args.stage != "fit":
+        configs[0].computation_device = "cpu"
+    pipe = MiniMaxH3Pipeline.from_pretrained(torch_dtype=torch.bfloat16, device=device,
                                              model_configs=configs, processor_config=processor)
-    required = ("processor", "text_encoder", "video_vae") if stage == "prepare" else ("dit",)
     for name in required:
         if getattr(pipe, name) is None:
             raise RuntimeError(f"DiffSynth could not identify {name} in the supplied Ref2VA weights.")
@@ -95,9 +146,56 @@ def load_pipeline(args, stage):
     return pipe
 
 
-def prepare(args, cache):
-    dataset = Ref2VA4DDataset(args.dataset / "metadata.json", height=args.height,
+def make_dataset(args):
+    if args.dataset_format == "dl3dv":
+        from ref2va4d.dl3dv import StaticDL3DVDataset
+        return StaticDL3DVDataset(args.dataset, height=args.height, width=args.width,
+                                  num_frames=args.num_frames, seed=args.seed,
+                                  samples_per_epoch=args.samples_per_epoch, image_device=args.image_device)
+    return Ref2VA4DDataset(args.dataset / "metadata.json", height=args.height,
                               width=args.width, num_frames=args.num_frames)
+
+
+def warp_config(args):
+    if not args.pi3x_warp_reference:
+        return None
+    from ref2va4d.pi3x_warp import DEFAULT_PI3X_CHECKPOINT, DEFAULT_PI3X_REPO
+    from ref2va4d.warp_reference import PI3X_CONDITIONING
+    return dict(mode=PI3X_CONDITIONING, repo=str(Path(args.pi3x_repo or DEFAULT_PI3X_REPO).resolve()),
+                checkpoint=str(Path(args.pi3x_weights or DEFAULT_PI3X_CHECKPOINT).resolve()))
+
+
+def build_warp_renderer(args, config):
+    if config is None:
+        return None
+    from ref2va4d.pi3x_warp import Pi3XWarpRenderer
+    return Pi3XWarpRenderer(repo=config["repo"], checkpoint=config["checkpoint"], device=args.encoder_device)
+
+
+def encode_draw(args, pipe, sample, draw, renderer=None, fixed_prompt=None, output_device="cpu"):
+    source_count = len(sample["references"])
+    warp_info = ""
+    video_short_edge, max_video_pixels = args.ref_video_short_edge, args.ref_video_max_pixels
+    if renderer is not None:
+        from ref2va4d.warp_reference import add_warp_reference
+        try:
+            sample = add_warp_reference(sample, renderer)
+        finally:
+            if not args.no_cpu_offload:
+                renderer.offload()
+        stats = renderer.last_stats
+        warp_info = (f" warp_frames={len(sample['references'][-1]['video'])} "
+                     f"warp_coverage={stats['mean_coverage']:.3f} scale_source={stats['scale_source']}")
+        video_short_edge, max_video_pixels = min(args.width, args.height), args.width * args.height
+    print(f"Encoding draw={draw} scene={sample.get('scene', '')} refs={source_count} "
+          f"frames={len(sample['video'])} canvas={sample['video'][0].size}{warp_info}", flush=True)
+    return encode_sample(pipe, sample, seed=args.seed + draw, ref_image_short_edge=args.ref_image_short_edge,
+                         ref_video_short_edge=video_short_edge, ref_video_max_pixels=max_video_pixels,
+                         fixed_prompt=fixed_prompt, output_device=output_device)
+
+
+def prepare(args, cache, fixed_prompt=None):
+    dataset = make_dataset(args)
     # Publish a completed cache in one rename; a failed encode never becomes a training dataset.
     if cache.exists():
         raise FileExistsError(f"Use --stage train to use the existing cache, or choose a new cache path: {cache}")
@@ -106,69 +204,216 @@ def prepare(args, cache):
         working = Path(staging) / "items"
         working.mkdir()
         pipe = load_pipeline(args, "prepare")
-        for i, sample in enumerate(dataset):
-            item = encode_sample(pipe, sample, seed=args.seed + i, ref_image_short_edge=args.ref_image_short_edge,
-                                 ref_video_short_edge=args.ref_video_short_edge,
-                                 ref_video_max_pixels=args.ref_video_max_pixels)
+        warp = warp_config(args)
+        renderer = build_warp_renderer(args, warp)
+        for i in range(len(dataset)):
+            item = encode_draw(args, pipe, dataset[i], i, renderer, fixed_prompt)
             torch.save(item, working / f"{i:07d}.pt")
             print(f"Encoded {i+1}/{len(dataset)}", flush=True)
         manifest = dict(format="ref2va4d-v1", count=len(dataset), dataset=str(args.dataset.resolve()),
                         width=args.width, height=args.height, num_frames=args.num_frames)
+        if warp is not None:
+            manifest["warp_reference"] = warp
+        if fixed_prompt is not None:
+            manifest["fixed_prompt"] = fixed_prompt["identity"]
         (working / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         working.rename(cache)
 
 
-def train(args, cache):
-    manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
-    if manifest["format"] != "ref2va4d-v1" or manifest["count"] < 1:
-        raise ValueError("Invalid Ref2VA 4D cache manifest")
-    if Path(manifest["dataset"]) != args.dataset.resolve():
-        raise ValueError("The cache belongs to a different dataset directory")
+def report_peak_gpu_memory(device, replicas, rank, step):
+    peak = torch.tensor([torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device)],
+                        dtype=torch.int64, device=device)
+    if replicas > 1:
+        torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+    if rank == 0:
+        allocated, reserved = peak.tolist()
+        print(f"completed_step={step} max_rank_peak_allocated_bytes={allocated} "
+              f"max_rank_peak_reserved_bytes={reserved}", flush=True)
+
+
+def train(args, cache, fixed_prompt=None):
+    from ref2va4d.replicas import init_replicas, partition_steps, sync_gradients
+    from ref2va4d.train_state import save_train_state, restore_train_state
+    if args.fsdp:
+        # The launcher exposes only this worker's physical GPU.
+        torch.cuda.set_device(0)
+        torch.cuda.init()
+    rank, replicas = init_replicas()
+    online = cache is None
+    prompt_identity = fixed_prompt["identity"] if fixed_prompt is not None else None
+    warp = warp_config(args)
+    renderer = build_warp_renderer(args, warp) if online else None
+    if online:
+        dataset = make_dataset(args)
+        if not args.fsdp:
+            encoder = load_pipeline(args, "prepare")
+        count = len(dataset)
+    else:
+        manifest = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+        if manifest["format"] != "ref2va4d-v1" or manifest["count"] < 1:
+            raise ValueError("Invalid Ref2VA 4D cache manifest")
+        if Path(manifest["dataset"]) != args.dataset.resolve():
+            raise ValueError("The cache belongs to a different dataset directory")
+        if manifest.get("warp_reference") != warp:
+            raise ValueError("Cache Pi3X warp conditioning differs from the requested training configuration")
+        if manifest.get("fixed_prompt") != prompt_identity:
+            raise ValueError("Encoded dataset and requested text conditioning differ")
+        if warp is not None and (manifest["width"], manifest["height"], manifest["num_frames"]) != (
+                args.width, args.height, args.num_frames):
+            raise ValueError("Warp cache dimensions or target frame count differ from the requested training run")
+        count = manifest["count"]
     pipe = load_pipeline(args, "train")
     options = dict(lora_rank=args.lora_rank, heads=8, head_dim=128, rank=128, time_dim=16)
+    if args.camera_encoding == "rice":
+        options.update(camera_encoding="rice", rice_dense_registers=args.rice_dense_registers, time_dim=28)
     attach_trainable_layers(pipe, **options)
+    pipe.ref2va4d_reference_conditioning = warp["mode"] if warp is not None else None
+    pipe.ref2va4d_fixed_prompt = prompt_identity
+    if args.rice_init_adapter:
+        from ref2va4d.training import initialize_rice_from_adapter
+        initialize_rice_from_adapter(pipe, args.rice_init_adapter, options)
     if args.viewnext_adapter:
         from ref2va4d.adapter import load_viewnext_camera
         load_viewnext_camera(pipe.dit, args.viewnext_adapter)
+    if args.fsdp:
+        from ref2va4d.sharded import (shard_dit, clip_sharded_grad_norm_, save_sharded_adapter,
+                                      save_sharded_train_state, restore_sharded_train_state)
+        shard_dit(pipe.dit)
+        if online:
+            # Load the frozen encoders after distributing the backbone. Each GPU
+            # can then encode and train on its own scene without CPU offloading.
+            torch.cuda.empty_cache()
+            encoder = load_pipeline(args, "prepare")
+    if args.block_device:
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+        blocks = pipe.dit.blocks
+        first, stop = len(blocks) // 4, 3 * len(blocks) // 4
+        for i in range(first, stop + 1):
+            device = args.block_device if i < stop else pipe.device
+            add_hook_to_module(blocks[i], AlignDevicesHook(execution_device=device, place_submodules=True))
     pipe.dit.train()
     params = [p for p in pipe.dit.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.learning_rate, foreach=False)
     args.output_path.mkdir(parents=True, exist_ok=True)
     generator = torch.Generator().manual_seed(args.seed)
-    count = manifest["count"]
-    step = 0
+    identity = dict(dataset=str(args.dataset.resolve()), count=count, repeat=args.dataset_repeat,
+                    seed=args.seed, replicas=replicas, height=args.height, width=args.width,
+                    frames=args.num_frames, rank=args.lora_rank, lr=args.learning_rate,
+                    model_root=str(args.model_root), flow_shift=args.flow_shift, audio_flow_shift=args.audio_flow_shift)
+    if args.camera_encoding == "rice":
+        identity.update(camera_encoding="rice", rice_dense_registers=args.rice_dense_registers)
+    if warp is not None:
+        identity["warp_reference"] = warp
+    if prompt_identity is not None:
+        identity["fixed_prompt"] = prompt_identity
+    state_path = args.output_path / "latest.pt"
+    restore_state = restore_sharded_train_state if args.fsdp else restore_train_state
+    write_state = save_sharded_train_state if args.fsdp else save_train_state
+    write_adapter = save_sharded_adapter if args.fsdp else save_adapter
+    step = restore_state(state_path, pipe, optimizer, identity) if args.resume else 0
+    steps_per_epoch = math.ceil(count * args.dataset_repeat / replicas)
+    print(f"rank={rank}/{replicas} draws_per_epoch={count * args.dataset_repeat} "
+          f"updates_per_epoch={steps_per_epoch} resume_step={step}", flush=True)
+    checkpoint_offload = online and (args.rice_dense_registers or warp is not None) and not args.no_cpu_offload
+    encoded_device = pipe.device if args.no_cpu_offload else "cpu"
+    if rank == 0:
+        print(f"no_cpu_offload={args.no_cpu_offload} gradient_checkpointing=True "
+              f"checkpoint_activation_cpu_offload={checkpoint_offload} "
+              f"pi3x_cpu_offload={renderer is not None and not args.no_cpu_offload} "
+              f"online_item_cpu_staging={online and not args.no_cpu_offload}", flush=True)
+    if args.max_steps is not None or args.benchmark_report_step is not None:
+        torch.cuda.reset_peak_memory_stats(pipe.device)
     for epoch in range(args.num_epochs):
-        for index in torch.randperm(count * args.dataset_repeat, generator=generator).tolist():
-            item = torch.load(cache / f"{index % count:07d}.pt", map_location="cpu", weights_only=True)
+        order = torch.randperm(count * args.dataset_repeat, generator=generator).tolist()
+        for offset, (index, active_count, active) in enumerate(partition_steps(order, rank, replicas)):
+            if args.max_steps is not None and step >= args.max_steps:
+                break
+            global_step = epoch * steps_per_epoch + offset + 1
+            if global_step <= step:
+                continue
+            started = time.monotonic()
+            if replicas > 1 or args.state_interval or args.resume:
+                torch.manual_seed(args.seed + (global_step - 1) * replicas + rank)
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = training_loss(pipe, item)
-            if not torch.isfinite(loss).all():
-                raise FloatingPointError(f"Nonfinite loss at step {step+1}")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+            loss_value = torch.zeros((), device=pipe.device)
+            if active or args.fsdp:
+                if online:
+                    draw_epoch = epoch * args.dataset_repeat + index // count
+                    if dataset.epoch != draw_epoch:
+                        dataset.set_epoch(draw_epoch)
+                    item = encode_draw(args, encoder, dataset[index % count], (global_step - 1) * replicas + rank,
+                                       renderer, fixed_prompt, output_device=encoded_device)
+                else:
+                    item = torch.load(cache / f"{index % count:07d}.pt", map_location="cpu", weights_only=True)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    loss = training_loss(pipe, item, checkpoint_offload=checkpoint_offload)
+                del item
+                if not torch.isfinite(loss).all():
+                    raise FloatingPointError(f"Nonfinite loss at step {global_step}, rank {rank}")
+                if args.fsdp:
+                    # All workers traverse all FSDP collectives on a short final batch.
+                    # Remove padding from both the gradient average and the loss log.
+                    (loss * (replicas / active_count if active else 0.)).backward()
+                else:
+                    loss.backward()
+                if active:
+                    loss_value = loss.detach().float().reshape(())
+            if replicas > 1:
+                if not args.fsdp:
+                    sync_gradients(params, active_count, active)
+                torch.distributed.all_reduce(loss_value)
+                loss_value /= active_count
+            grad_norm = (clip_sharded_grad_norm_(params, 1.0) if args.fsdp else
+                         torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True))
             optimizer.step()
-            step += 1
-            print(f"epoch={epoch+1} step={step} loss={loss.item():.5f}", flush=True)
-            if args.save_steps and step % args.save_steps == 0:
-                save_adapter(pipe, args.output_path / f"step-{step}.safetensors", options)
-        save_adapter(pipe, args.output_path / f"epoch-{epoch+1}.safetensors", options)
+            step = global_step
+            if rank == 0:
+                for device in {p.device for p in params}:
+                    torch.cuda.synchronize(device)
+                print(f"epoch={epoch+1} step={step} samples={active_count} loss={loss_value.item():.5f} "
+                      f"grad_norm={grad_norm.item():.5f} seconds={time.monotonic()-started:.2f}", flush=True)
+            if step == args.benchmark_report_step:
+                report_peak_gpu_memory(pipe.device, replicas, rank, step)
+            if rank == 0 or args.fsdp:
+                if args.save_steps and step % args.save_steps == 0:
+                    write_adapter(pipe, args.output_path / f"step-{step}.safetensors", options)
+                if offset + 1 == steps_per_epoch:
+                    write_adapter(pipe, args.output_path / f"epoch-{epoch+1}.safetensors", options)
+                if args.state_interval and (step % args.state_interval == 0 or offset + 1 == steps_per_epoch):
+                    write_state(state_path, pipe, optimizer, step, identity)
+        if args.max_steps is not None and step >= args.max_steps:
+            break
+    if args.max_steps is not None and step != args.benchmark_report_step:
+        report_peak_gpu_memory(pipe.device, replicas, rank, step)
+    if replicas > 1:
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+
 
 
 def main():
     args = parse_args()
+    fixed_prompt = None
+    if args.fixed_prompt_cache is not None:
+        from ref2va4d.fixed_prompt import load_fixed_prompt
+        fixed_prompt = load_fixed_prompt(args.fixed_prompt_cache)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; run the training launcher on a GPU worker.")
     torch.manual_seed(args.seed)
     args.output_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.dataset_format == "dl3dv" and args.stage == "fit":
+        if args.cache_dir is not None:
+            raise ValueError("DL3DV fit samples online; use separate prepare/train stages for a fixed cache")
+        train(args, None, fixed_prompt)
+        return
     with tempfile.TemporaryDirectory(dir=args.output_path.parent) as tmp:
         cache = args.cache_dir or (Path(tmp) / "encoded")
         if args.stage in ("fit", "prepare"):
-            prepare(args, cache)
+            prepare(args, cache, fixed_prompt)
         if args.stage in ("fit", "train"):
             gc.collect()
             torch.cuda.empty_cache()
-            train(args, cache)
+            train(args, cache, fixed_prompt)
 
 
 if __name__ == "__main__":

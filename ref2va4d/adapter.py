@@ -24,6 +24,10 @@ def camera_controls(pipe, scene_geometry):
 
 
 def _branch_inputs(geometry, layer):
+    if getattr(layer, "position_encoding", None) == "atlas_rice":
+        from .rice import rice_branch_inputs
+        return rice_branch_inputs(geometry)
+
     from diffsynth.nvs.camera_branch import camera_branch_inputs, time_inverse_frequencies
 
     packed = geometry.packed
@@ -78,7 +82,8 @@ def _conditioned_model_fn(base_model_fn, pipe, *, dit, packed, video_latents, sc
             if geometry.packed["img_pos"] is not packed["img_pos"]:
                 raise ValueError("Prebuilt geometry belongs to another packing; pass camera tracks for CFG")
         else:
-            geometry = build_geometry(packed, kwargs["ref_blocks"], video_latents.shape[-3:], scene_geometry)
+            geometry = build_geometry(packed, kwargs["ref_blocks"], video_latents.shape[-3:], scene_geometry,
+                                      **pipe.ref2va4d_geometry_options)
         branch = _branch_inputs(geometry, dit.blocks[0].camera_branch)
         if cache is not None:
             cache[key] = (packed, geometry, branch)
@@ -88,20 +93,33 @@ def _conditioned_model_fn(base_model_fn, pipe, *, dit, packed, video_latents, sc
     return base_model_fn(dit=call_dit, packed=geometry.packed, video_latents=video_latents, **kwargs)
 
 
-def install_camera_control(pipe, *, heads=8, head_dim=128, rank=128, time_dim=16):
+def install_camera_control(pipe, *, heads=8, head_dim=128, rank=128, time_dim=None,
+                           camera_encoding="viewnext", rice_dense_registers=False):
     """Attach trainable spatial and temporal parameters after installing LoRA, before the optimizer."""
     from diffsynth.nvs.camera_branch import enable_camera_branch
 
     if isinstance(pipe.model_fn, partial) and pipe.model_fn.func is _conditioned_model_fn:
         raise ValueError("Camera conditioning is already installed on this pipeline")
+    if camera_encoding not in ("viewnext", "rice"):
+        raise ValueError(f"Unknown camera encoding {camera_encoding!r}")
+    if rice_dense_registers and camera_encoding != "rice":
+        raise ValueError("Dense per-frame registers require camera_encoding='rice'")
+    if time_dim is None:
+        time_dim = 28 if camera_encoding == "rice" else 16
+    if camera_encoding == "rice" and (head_dim != 128 or time_dim != 28):
+        raise ValueError("RICE uses 128-channel heads with 28 timestamp channels")
     if time_dim < 2 or time_dim % 2:
         raise ValueError("time_dim must be a positive even number")
     # NF4 linear weights may have an integer storage dtype. RMSNorm parameters
     # stay floating point and indicate the native compute location.
     parameter = pipe.dit.blocks[0].norm1.weight
-    branches, _ = enable_camera_branch(pipe.dit, heads=heads, head_dim=head_dim,
-                                       rope_dim=head_dim // 2, rank=rank, time_dims=time_dim,
-                                       dtype=parameter.dtype, device=parameter.device)
+    options = dict(heads=heads, head_dim=head_dim, rank=rank, dtype=parameter.dtype, device=parameter.device)
+    if camera_encoding == "rice":
+        from .rice import enable_rice_branch
+        branches, _ = enable_rice_branch(pipe.dit, **options)
+    else:
+        branches, _ = enable_camera_branch(pipe.dit, rope_dim=head_dim // 2, time_dims=time_dim, **options)
+    pipe.ref2va4d_geometry_options = dict(camera_encoding=camera_encoding, rice_dense_registers=rice_dense_registers)
     for branch in branches:
         branch.requires_grad_(True)
     pipe.model_fn = partial(_conditioned_model_fn, pipe.model_fn, pipe)

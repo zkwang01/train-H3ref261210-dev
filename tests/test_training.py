@@ -9,7 +9,9 @@ import torch
 from diffsynth.models.minimax_h3_dit import MiniMaxH3DiT
 from diffsynth.pipelines.minimax_h3_audio_video import MiniMaxH3Pipeline
 
-from ref2va4d.training import attach_trainable_layers, load_adapter, save_adapter, training_loss
+from ref2va4d.adapter import camera_controls
+from ref2va4d.training import (attach_trainable_layers, initialize_rice_from_adapter, load_adapter,
+                               save_adapter, training_loss)
 
 
 def tiny_pipeline(device):
@@ -112,6 +114,56 @@ class Ref2VA4DTrainingTest(unittest.TestCase):
             save_adapter(pipe, path, options)
             restored = load_adapter(tiny_pipeline(device), path)
             torch.testing.assert_close(fixed_noise_prediction(restored, sample), prediction)
+
+    def test_rice_warm_start_training_and_inference(self):
+        device = os.environ.get("REF2VA_TEST_DEVICE", "cpu")
+        common = dict(lora_rank=2, heads=2, head_dim=128, rank=8)
+        old_options = dict(common, time_dim=16)
+        old = tiny_pipeline(device)
+        attach_trainable_layers(old, **old_options)
+        # Mark learned weights so a no-op warm start cannot reproduce the checkpoint.
+        with torch.no_grad():
+            for param in old.dit.parameters():
+                if param.requires_grad:
+                    param.add_(0.01)
+        sample = encoded_sample()
+        sample["input_latents"] = torch.randn(1, 24, 7, 6, 8)  # 3 x 4 target patches
+        with tempfile.TemporaryDirectory() as temp:
+            legacy = Path(temp) / "legacy.safetensors"
+            save_adapter(old, legacy, old_options)
+            for dense in (False, True):
+                with self.subTest(dense=dense):
+                    options = dict(common, camera_encoding="rice", rice_dense_registers=dense, time_dim=28)
+                    pipe = tiny_pipeline(device)
+                    attach_trainable_layers(pipe, **options)
+                    initialize_rice_from_adapter(pipe, legacy, options)
+                    old_params = dict(old.dit.named_parameters())
+                    trainable = {k: v for k, v in pipe.dit.named_parameters() if v.requires_grad}
+                    for name, param in trainable.items():
+                        torch.testing.assert_close(param, old_params[name], rtol=0, atol=0)
+                    optimizer = torch.optim.AdamW(trainable.values(), lr=1e-2)
+                    loss = training_loss(pipe, sample, checkpointing=True, checkpoint_offload=dense)
+                    loss.backward()
+                    camera_gradients = [p.grad for k, p in trainable.items() if "camera_branch" in k]
+                    self.assertTrue(all(g is not None and torch.isfinite(g).all() for g in camera_gradients))
+                    self.assertTrue(any(torch.count_nonzero(g) for g in camera_gradients))
+                    optimizer.step()
+
+                    prediction = fixed_noise_prediction(pipe, sample)
+                    path = Path(temp) / f"rice-{dense}.safetensors"
+                    save_adapter(pipe, path, options)
+                    restored = load_adapter(tiny_pipeline(device), path)
+                    self.assertEqual(restored.ref2va4d_geometry_options["rice_dense_registers"], dense)
+                    # Exercise the public inference context on the same fixed noisy latent.
+                    conditioned = restored.model_fn
+
+                    def use_context(**kwargs):
+                        kwargs.pop("scene_geometry")
+                        return conditioned(**kwargs)
+
+                    restored.model_fn = use_context
+                    with camera_controls(restored, sample["scene_geometry"]):
+                        torch.testing.assert_close(fixed_noise_prediction(restored, sample), prediction)
 
 
 if __name__ == "__main__":
