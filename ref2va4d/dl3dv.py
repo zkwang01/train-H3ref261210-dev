@@ -72,7 +72,10 @@ class StaticDL3DVDataset(Dataset):
     """Read the training split. Each epoch shuffles scenes and draws new views."""
 
     def __init__(self, root, *, height=352, width=640, num_frames=73, seed=0, samples_per_epoch=None,
-                 image_device="cpu"):
+                 image_device="cpu", max_image_refs=6):
+        if max_image_refs < 1:
+            raise ValueError("max_image_refs must be positive")
+        self.max_image_refs = max_image_refs
         self.root = Path(root) / "train"
         with (self.root / "index.json").open() as f:
             self.entries = list(json.load(f).items())
@@ -115,7 +118,7 @@ class StaticDL3DVDataset(Dataset):
                 raise ValueError(f"{key}: expected one finite source timestamp per image")
             # Sorted unique times preserve a single original JPEG/camera pair per timestamp.
             _, source_indices = np.unique(timestamps, return_index=True)
-            available_refs = min(6, len(source_indices) - self.num_frames)
+            available_refs = min(self.max_image_refs, len(source_indices) - self.num_frames)
             if available_refs >= 1:
                 break
         else:

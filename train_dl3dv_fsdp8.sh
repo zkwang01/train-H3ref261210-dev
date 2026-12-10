@@ -8,11 +8,12 @@ export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}}"
 
+workers="${FSDP_WORKERS:-8}"
 if [[ "${1:-}" == --worker ]]; then
     shift
     IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-    if [[ "${LOCAL_WORLD_SIZE:-}" != 8 || "${#devices[@]}" != 8 ]]; then
-        echo "FSDP8 requires eight local workers and eight visible GPUs." >&2
+    if [[ "${LOCAL_WORLD_SIZE:-}" != "$workers" || "${#devices[@]}" != "$workers" ]]; then
+        echo "Expected $workers local FSDP workers and visible GPUs." >&2
         exit 1
     fi
     export CUDA_VISIBLE_DEVICES="${devices[LOCAL_RANK]}"
@@ -22,6 +23,6 @@ if [[ "${1:-}" == --worker ]]; then
         --fsdp --height 352 --width 640 --ref_image_short_edge 352 --num_frames 73 \
         --encoder_device cuda:0 --text_device cuda:0 --image_device cuda:0 --lora_rank 32 --num_epochs 2 "$@"
 fi
-exec "$PYTHON" -m torch.distributed.run --nnodes=1 --nproc-per-node=8 \
+exec "$PYTHON" -m torch.distributed.run --nnodes=1 --nproc-per-node="$workers" \
     --rdzv-backend=c10d --rdzv-endpoint="127.0.0.1:${MASTER_PORT:-0}" \
     --max-restarts=0 --no-python bash "$project_dir/train_dl3dv_fsdp8.sh" --worker "$@"

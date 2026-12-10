@@ -1,9 +1,11 @@
 """Train a Ref2VA LoRA with a ViewNeXt or RICE camera branch and per-frame scene time."""
 import argparse
+from contextlib import nullcontext
 import gc
 import json
 import math
 import os
+import random
 import tempfile
 import time
 from pathlib import Path
@@ -37,10 +39,21 @@ def parse_args():
                    help="Give each source frame of a compressed latent one RICE register per spatial patch")
     p.add_argument("--rice_init_adapter", type=Path,
                    help="Warm-start RICE LoRA and shared projections from a trained ref2va4d ViewNeXt checkpoint")
-    p.add_argument("--pi3x_warp_reference", action="store_true",
+    warp = p.add_mutually_exclusive_group()
+    warp.add_argument("--pi3x_warp_reference", action="store_true",
                    help="Add a target-view point-cloud video rendered using the reference images and camera tracks")
     p.add_argument("--pi3x_repo", type=Path, help="Checkout of Pi3 containing the pi3 package")
     p.add_argument("--pi3x_weights", type=Path, help="Local Pi3X safetensors weights")
+    warp.add_argument("--loopmap_warp_reference", action="store_true",
+                      help="Render the point-cloud reference using LoopMap")
+    p.add_argument("--loopmap_repo", type=Path)
+    p.add_argument("--loopmap_weights", type=Path)
+    p.add_argument("--max_image_refs", type=int, default=6, help="Maximum number of DL3DV image references")
+    p.add_argument("--gradient_accumulation_steps", type=int, default=1)
+    p.add_argument("--reference_dropout", type=float, default=0.,
+                   help="Probability of target-only conditioning with a neutral prompt during online fitting")
+    p.add_argument("--nonfinite_retries", type=int, default=0,
+                   help="Retry an optimizer batch with new diffusion noise after a nonfinite loss or gradient")
     p.add_argument("--lora_rank", type=int, default=128)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--width", type=int, default=832)
@@ -74,6 +87,13 @@ def parse_args():
         p.error("Invalid rank, training length, learning rate, save interval or reference resolution")
     if args.samples_per_epoch is not None and args.samples_per_epoch < 1:
         p.error("--samples_per_epoch must be positive")
+    if min(args.max_image_refs, args.gradient_accumulation_steps) < 1:
+        p.error("Reference count and gradient accumulation must be positive")
+    if not 0 <= args.reference_dropout <= 1 or args.nonfinite_retries < 0:
+        p.error("Expected a reference dropout probability in [0, 1] and a nonnegative retry count")
+    if args.reference_dropout and (args.fixed_prompt_cache is None or args.stage != "fit"
+                                   or args.dataset_format != "dl3dv"):
+        p.error("Reference dropout requires online DL3DV fitting with a fixed prompt cache")
     if args.max_steps is not None and args.max_steps < 1:
         p.error("--max_steps must be positive")
     if args.benchmark_report_step is not None and args.benchmark_report_step < 1:
@@ -84,8 +104,13 @@ def parse_args():
         p.error("Choose one source of initial weights: --rice_init_adapter, --viewnext_adapter, or --resume")
     if (args.pi3x_repo or args.pi3x_weights) and not args.pi3x_warp_reference:
         p.error("--pi3x_repo and --pi3x_weights require --pi3x_warp_reference")
-    if args.fixed_prompt_cache is not None and args.dataset_format == "dl3dv" and not args.pi3x_warp_reference:
-        p.error("DL3DV fixed prompt layouts require the projected video from --pi3x_warp_reference")
+    if args.loopmap_warp_reference != bool(args.loopmap_repo and args.loopmap_weights):
+        p.error("LoopMap rendering requires --loopmap_warp_reference, --loopmap_repo and --loopmap_weights")
+    if not args.loopmap_warp_reference and (args.loopmap_repo or args.loopmap_weights):
+        p.error("LoopMap paths require --loopmap_warp_reference")
+    if (args.fixed_prompt_cache is not None and args.dataset_format == "dl3dv"
+            and not (args.pi3x_warp_reference or args.loopmap_warp_reference)):
+        p.error("DL3DV fixed prompt layouts require a projected video reference")
     if args.fsdp and args.block_device:
         p.error("--fsdp manages DiT placement and requires --block_device to be omitted")
     return args
@@ -151,12 +176,18 @@ def make_dataset(args):
         from ref2va4d.dl3dv import StaticDL3DVDataset
         return StaticDL3DVDataset(args.dataset, height=args.height, width=args.width,
                                   num_frames=args.num_frames, seed=args.seed,
-                                  samples_per_epoch=args.samples_per_epoch, image_device=args.image_device)
+                                  samples_per_epoch=args.samples_per_epoch, image_device=args.image_device,
+                                  max_image_refs=args.max_image_refs)
     return Ref2VA4DDataset(args.dataset / "metadata.json", height=args.height,
                               width=args.width, num_frames=args.num_frames)
 
 
 def warp_config(args):
+    if args.loopmap_warp_reference:
+        from ref2va4d.warp_reference import LOOPMAP_CONDITIONING
+
+        return dict(mode=LOOPMAP_CONDITIONING, repo=str(args.loopmap_repo.resolve()),
+                    checkpoint=str(args.loopmap_weights.resolve()))
     if not args.pi3x_warp_reference:
         return None
     from ref2va4d.pi3x_warp import DEFAULT_PI3X_CHECKPOINT, DEFAULT_PI3X_REPO
@@ -168,6 +199,12 @@ def warp_config(args):
 def build_warp_renderer(args, config):
     if config is None:
         return None
+    from ref2va4d.warp_reference import LOOPMAP_CONDITIONING
+
+    if config["mode"] == LOOPMAP_CONDITIONING:
+        from ref2va4d.loopmap_warp import LoopMapWarpRenderer
+
+        return LoopMapWarpRenderer(repo=config["repo"], checkpoint=config["checkpoint"], device=args.encoder_device)
     from ref2va4d.pi3x_warp import Pi3XWarpRenderer
     return Pi3XWarpRenderer(repo=config["repo"], checkpoint=config["checkpoint"], device=args.encoder_device)
 
@@ -176,7 +213,15 @@ def encode_draw(args, pipe, sample, draw, renderer=None, fixed_prompt=None, outp
     source_count = len(sample["references"])
     warp_info = ""
     video_short_edge, max_video_pixels = args.ref_video_short_edge, args.ref_video_max_pixels
-    if renderer is not None:
+    drop_references = (args.reference_dropout > 0 and
+                       random.Random(f"reference-dropout/{args.seed}/{draw}").random() < args.reference_dropout)
+    if drop_references:
+        geometry = sample["scene_geometry"]
+        sample = dict(sample, references=[], scene_geometry=dict(
+            geometry, references=[], normalization_references=geometry["references"]))
+        source_count = 0
+        warp_info = " reference_dropout=True"
+    elif renderer is not None:
         from ref2va4d.warp_reference import add_warp_reference
         try:
             sample = add_warp_reference(sample, renderer)
@@ -186,6 +231,8 @@ def encode_draw(args, pipe, sample, draw, renderer=None, fixed_prompt=None, outp
         stats = renderer.last_stats
         warp_info = (f" warp_frames={len(sample['references'][-1]['video'])} "
                      f"warp_coverage={stats['mean_coverage']:.3f} scale_source={stats['scale_source']}")
+        if "loop_steps" in stats:
+            warp_info += f" loopmap_steps={stats['loop_steps']}"
         video_short_edge, max_video_pixels = min(args.width, args.height), args.width * args.height
     print(f"Encoding draw={draw} scene={sample.get('scene', '')} refs={source_count} "
           f"frames={len(sample['video'])} canvas={sample['video'][0].size}{warp_info}", flush=True)
@@ -255,7 +302,7 @@ def train(args, cache, fixed_prompt=None):
         if Path(manifest["dataset"]) != args.dataset.resolve():
             raise ValueError("The cache belongs to a different dataset directory")
         if manifest.get("warp_reference") != warp:
-            raise ValueError("Cache Pi3X warp conditioning differs from the requested training configuration")
+            raise ValueError("Cache warp conditioning differs from the requested training configuration")
         if manifest.get("fixed_prompt") != prompt_identity:
             raise ValueError("Encoded dataset and requested text conditioning differ")
         if warp is not None and (manifest["width"], manifest["height"], manifest["num_frames"]) != (
@@ -302,6 +349,12 @@ def train(args, cache, fixed_prompt=None):
                     model_root=str(args.model_root), flow_shift=args.flow_shift, audio_flow_shift=args.audio_flow_shift)
     if args.camera_encoding == "rice":
         identity.update(camera_encoding="rice", rice_dense_registers=args.rice_dense_registers)
+    if args.gradient_accumulation_steps != 1:
+        identity["gradient_accumulation_steps"] = args.gradient_accumulation_steps
+    if args.reference_dropout:
+        identity["reference_dropout"] = args.reference_dropout
+    if args.max_image_refs != 6:
+        identity["max_image_refs"] = args.max_image_refs
     if warp is not None:
         identity["warp_reference"] = warp
     if prompt_identity is not None:
@@ -311,60 +364,112 @@ def train(args, cache, fixed_prompt=None):
     write_state = save_sharded_train_state if args.fsdp else save_train_state
     write_adapter = save_sharded_adapter if args.fsdp else save_adapter
     step = restore_state(state_path, pipe, optimizer, identity) if args.resume else 0
-    steps_per_epoch = math.ceil(count * args.dataset_repeat / replicas)
+    batch_size = replicas * args.gradient_accumulation_steps
+    steps_per_epoch = math.ceil(count * args.dataset_repeat / batch_size)
+    if args.max_steps is not None and args.num_epochs * steps_per_epoch < args.max_steps:
+        raise ValueError("Increase --num_epochs to reach --max_steps")
     print(f"rank={rank}/{replicas} draws_per_epoch={count * args.dataset_repeat} "
-          f"updates_per_epoch={steps_per_epoch} resume_step={step}", flush=True)
+          f"updates_per_epoch={steps_per_epoch} resume_step={step} global_batch_size={batch_size} "
+          f"gradient_accumulation_steps={args.gradient_accumulation_steps} max_image_refs={args.max_image_refs} reference_dropout={args.reference_dropout}", flush=True)
     checkpoint_offload = online and (args.rice_dense_registers or warp is not None) and not args.no_cpu_offload
     encoded_device = pipe.device if args.no_cpu_offload else "cpu"
     if rank == 0:
         print(f"no_cpu_offload={args.no_cpu_offload} gradient_checkpointing=True "
               f"checkpoint_activation_cpu_offload={checkpoint_offload} "
-              f"pi3x_cpu_offload={renderer is not None and not args.no_cpu_offload} "
+              f"warp_cpu_offload={renderer is not None and not args.no_cpu_offload} "
               f"online_item_cpu_staging={online and not args.no_cpu_offload}", flush=True)
     if args.max_steps is not None or args.benchmark_report_step is not None:
         torch.cuda.reset_peak_memory_stats(pipe.device)
     for epoch in range(args.num_epochs):
         order = torch.randperm(count * args.dataset_repeat, generator=generator).tolist()
-        for offset, (index, active_count, active) in enumerate(partition_steps(order, rank, replicas)):
+        for offset, start in enumerate(range(0, len(order), batch_size)):
             if args.max_steps is not None and step >= args.max_steps:
                 break
             global_step = epoch * steps_per_epoch + offset + 1
             if global_step <= step:
                 continue
             started = time.monotonic()
-            if replicas > 1 or args.state_interval or args.resume:
-                torch.manual_seed(args.seed + (global_step - 1) * replicas + rank)
-            optimizer.zero_grad(set_to_none=True)
-            loss_value = torch.zeros((), device=pipe.device)
-            if active or args.fsdp:
-                if online:
-                    draw_epoch = epoch * args.dataset_repeat + index // count
-                    if dataset.epoch != draw_epoch:
-                        dataset.set_epoch(draw_epoch)
-                    item = encode_draw(args, encoder, dataset[index % count], (global_step - 1) * replicas + rank,
-                                       renderer, fixed_prompt, output_device=encoded_device)
+            batch = order[start:start + batch_size]
+            active_count = len(batch)
+            microsteps = math.ceil(active_count / replicas)
+            for attempt in range(args.nonfinite_retries + 1):
+                optimizer.zero_grad(set_to_none=True)
+                loss_value = torch.zeros((), device=pipe.device)
+                contributed = False
+                failed_loss = False
+                for microstep, (index, _, active) in enumerate(partition_steps(batch, rank, replicas)):
+                    if args.fsdp and args.gradient_accumulation_steps > 1:
+                        pipe.dit.set_requires_gradient_sync(microstep + 1 == microsteps)
+                    draw = (global_step - 1) * batch_size + microstep * replicas + rank
+                    if replicas > 1 or args.state_interval or args.resume or args.gradient_accumulation_steps > 1 or attempt:
+                        torch.manual_seed(args.seed + draw + attempt * 1_000_003)
+                    if not (active or args.fsdp):
+                        continue
+                    if online:
+                        draw_epoch = epoch * args.dataset_repeat + index // count
+                        if dataset.epoch != draw_epoch:
+                            dataset.set_epoch(draw_epoch)
+                        item = encode_draw(args, encoder, dataset[index % count], draw, renderer, fixed_prompt,
+                                           output_device=encoded_device)
+                    else:
+                        item = torch.load(cache / f"{index % count:07d}.pt", map_location="cpu", weights_only=True)
+                    anomaly_step = os.environ.get("REF2VA_ANOMALY_STEP")
+                    debug = torch.autograd.detect_anomaly() if str(global_step) == anomaly_step else nullcontext()
+                    with debug:
+                        with torch.autocast("cuda", dtype=torch.bfloat16):
+                            loss = training_loss(pipe, item, checkpoint_offload=checkpoint_offload)
+                        del item
+                        bad_loss = (~torch.isfinite(loss)).to(torch.int32)
+                        if args.fsdp:
+                            torch.distributed.all_reduce(bad_loss, op=torch.distributed.ReduceOp.MAX)
+                        if (args.fsdp or replicas == 1) and bad_loss.item():
+                            if args.fsdp and microsteps > 1:
+                                raise FloatingPointError(f"Nonfinite loss at step {global_step}, microstep {microstep + 1}")
+                            failed_loss = True
+                            del loss
+                            break
+                        if args.fsdp:
+                            # Reduce accumulated gradients once, after the final microbatch.
+                            # Weight by the whole optimizer batch, including short final batches.
+                            (loss * (replicas / active_count if active else 0.)).backward()
+                        else:
+                            (loss / active_count if replicas == 1 else loss).backward()
+                    if active:
+                        contributed = True
+                        loss_value += loss.detach().float().reshape(())
+                    del loss
+                try:
+                    if failed_loss:
+                        raise FloatingPointError(f"Nonfinite loss at microstep {microstep + 1}")
+                    if replicas > 1:
+                        if not args.fsdp:
+                            sync_gradients(params, active_count, contributed)
+                        torch.distributed.all_reduce(loss_value)
+                    loss_value /= active_count
+                    grad_norm = (clip_sharded_grad_norm_(params, 1.0) if args.fsdp else
+                                 torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=False))
+                    if not torch.isfinite(grad_norm):
+                        raise FloatingPointError("Nonfinite gradient norm")
+                except FloatingPointError as exc:
+                    if args.nonfinite_retries and not failed_loss:
+                        names, grads = [], []
+                        for name, parameter in pipe.dit.named_parameters():
+                            if parameter.grad is not None:
+                                names.append(name)
+                                grads.append(parameter.grad.to_local() if args.fsdp else parameter.grad)
+                        if grads:
+                            norms = torch.stack(torch._foreach_norm(grads, 2.))
+                            bad = (~torch.isfinite(norms)).nonzero().flatten().tolist()
+                            del grads, norms
+                            if bad:
+                                print(f"nonfinite_gradients step={global_step} rank={rank} count={len(bad)} "
+                                      f"parameters={[names[i] for i in bad[:12]]}", flush=True)
+                    if attempt == args.nonfinite_retries:
+                        raise FloatingPointError(f"Step {global_step} failed on attempt {attempt + 1}: {exc}") from exc
+                    if rank == 0:
+                        print(f"retry_step={global_step} attempt={attempt + 1} reason={exc}", flush=True)
                 else:
-                    item = torch.load(cache / f"{index % count:07d}.pt", map_location="cpu", weights_only=True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss = training_loss(pipe, item, checkpoint_offload=checkpoint_offload)
-                del item
-                if not torch.isfinite(loss).all():
-                    raise FloatingPointError(f"Nonfinite loss at step {global_step}, rank {rank}")
-                if args.fsdp:
-                    # All workers traverse all FSDP collectives on a short final batch.
-                    # Remove padding from both the gradient average and the loss log.
-                    (loss * (replicas / active_count if active else 0.)).backward()
-                else:
-                    loss.backward()
-                if active:
-                    loss_value = loss.detach().float().reshape(())
-            if replicas > 1:
-                if not args.fsdp:
-                    sync_gradients(params, active_count, active)
-                torch.distributed.all_reduce(loss_value)
-                loss_value /= active_count
-            grad_norm = (clip_sharded_grad_norm_(params, 1.0) if args.fsdp else
-                         torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True))
+                    break
             optimizer.step()
             step = global_step
             if rank == 0:
@@ -375,11 +480,13 @@ def train(args, cache, fixed_prompt=None):
             if step == args.benchmark_report_step:
                 report_peak_gpu_memory(pipe.device, replicas, rank, step)
             if rank == 0 or args.fsdp:
-                if args.save_steps and step % args.save_steps == 0:
+                epoch_end = offset + 1 == steps_per_epoch
+                final_step = step == args.max_steps
+                if (args.save_steps and step % args.save_steps == 0) or (final_step and not epoch_end):
                     write_adapter(pipe, args.output_path / f"step-{step}.safetensors", options)
-                if offset + 1 == steps_per_epoch:
+                if epoch_end:
                     write_adapter(pipe, args.output_path / f"epoch-{epoch+1}.safetensors", options)
-                if args.state_interval and (step % args.state_interval == 0 or offset + 1 == steps_per_epoch):
+                if args.state_interval and (step % args.state_interval == 0 or epoch_end or final_step):
                     write_state(state_path, pipe, optimizer, step, identity)
         if args.max_steps is not None and step >= args.max_steps:
             break

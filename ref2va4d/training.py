@@ -51,7 +51,8 @@ def encode_sample(pipe, sample, *, seed, ref_image_short_edge, ref_video_short_e
         # can live on separate GPUs; each unit uses its model's own device.
         if isinstance(unit, MiniMaxH3Unit_PromptEmbedder):
             if fixed_prompt is not None:
-                positive.update(fixed_prompt_tensors(fixed_prompt, sample["references"], device=vae_device))
+                positive.update(fixed_prompt_tensors(fixed_prompt, sample["references"],
+                                                     negative=not sample["references"], device=vae_device))
                 continue
             pipe.device = next(pipe.text_encoder.parameters()).device
         try:
@@ -61,11 +62,12 @@ def encode_sample(pipe, sample, *, seed, ref_image_short_edge, ref_video_short_e
 
     # The prompt encoder consumes the prepared PIL frames. The DiT only needs block shapes.
     block_keys = ("kind", "latent_t", "latent_h", "latent_w", "ref_audio_t")
-    blocks = [{key: block[key] for key in block_keys if key in block} for block in shared["ref_blocks"]]
+    blocks = [{key: block[key] for key in block_keys if key in block} for block in shared.get("ref_blocks", [])]
+    anchor = shared.get("ref_visual_anchor")
     # The native packer constructs the integer layout on CPU. The large floating
     # tensors can pass straight from the online encoder to the training device.
     return dict(input_latents=shared["input_latents"].to(output_device),
-                ref_visual_anchor=shared["ref_visual_anchor"].to(output_device),
+                ref_visual_anchor=anchor.to(output_device) if anchor is not None else None,
                 prompt_embeds=positive["prompt_embeds"].to(output_device), text_token_tags=positive["text_token_tags"].cpu(),
                 ref_blocks=blocks, audio_shape=list(shared["audio_latents"].shape),
                 scene_geometry=sample["scene_geometry"])
@@ -74,6 +76,7 @@ def encode_sample(pipe, sample, *, seed, ref_image_short_edge, ref_video_short_e
 def training_loss(pipe, item, checkpointing=True, checkpoint_offload=False):
     video = item["input_latents"].to(pipe.device, pipe.torch_dtype)
     prompt = item["prompt_embeds"].to(pipe.device, pipe.torch_dtype)
+    anchor = item["ref_visual_anchor"]
     # Visual-only task. The audio stream uses a zero clean latent and the native H3 noise
     # schedule. It has no camera rows and contributes no supervision.
     audio = video.new_zeros(item["audio_shape"])
@@ -83,7 +86,7 @@ def training_loss(pipe, item, checkpointing=True, checkpoint_offload=False):
     return FlowMatchSFTMiniMaxH3AudioVideoLoss(
         pipe, input_latents=video, audio_input_latents=audio, audio_loss_weight=0.0,
         packed=packed, ref_blocks=item["ref_blocks"], scene_geometry=item["scene_geometry"], prompt_embeds=prompt,
-        ref_visual_anchor=item["ref_visual_anchor"].to(pipe.device, pipe.torch_dtype),
+        ref_visual_anchor=anchor.to(pipe.device, pipe.torch_dtype) if anchor is not None else None,
         imgvid_cond_noise_aug=pipe.imgvid_cond_noise_aug, use_gradient_checkpointing=checkpointing,
         use_gradient_checkpointing_offload=checkpoint_offload,
     )
